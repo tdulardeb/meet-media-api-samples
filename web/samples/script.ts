@@ -1,163 +1,250 @@
-/*
- * Copyright 2024 Google LLC
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
 import {MeetMediaApiClientImpl} from '../internal/meetmediaapiclient_impl';
 import {MeetConnectionState} from '../types/enums';
 import {MeetStreamTrack} from '../types/mediatypes';
-import {MeetSessionStatus} from '../types/meetmediaapiclient';
+import {MeetMediaApiClient, MeetSessionStatus} from '../types/meetmediaapiclient';
+import {CalendarService, DetectedMeeting} from './calendar-service';
+import {MeetingTracker} from './meeting-tracker';
+import {SummaryEngine} from './summary-engine';
+import {TranscriptionService} from './transcription-service';
 
-// Function maps session status to strings. If the session is joined, we go
-// ahead and request a layout.
-async function handleSessionChange(status: MeetSessionStatus) {
-  let statusString;
+// ── State ──────────────────────────────────────────────────────────────
+
+let calendarService: CalendarService | null = null;
+let activeClient: MeetMediaApiClient | null = null;
+let activeTracker: MeetingTracker | null = null;
+let activeTranscription: TranscriptionService | null = null;
+let activeMeetingStartTime = 0;
+let activeMeetingCode = '';
+let activeMeetingTitle = '';
+let lastSpeaker = 'Desconocido';
+
+const summaryEngine = new SummaryEngine();
+
+// ── Audio / Video element assignment ───────────────────────────────────
+
+const AUDIO_IDS = [1, 2, 3];
+let availableAudioIds = [...AUDIO_IDS];
+const trackIdToElementId = new Map<string, number>();
+
+function handleStreamChange(meetStreamTracks: MeetStreamTrack[]) {
+  const localAvailableAudioIds = new Set(AUDIO_IDS);
+
+  meetStreamTracks.forEach((mst: MeetStreamTrack) => {
+    if (mst.mediaStreamTrack.kind !== 'audio') return;
+
+    const elementId = trackIdToElementId.get(mst.mediaStreamTrack.id);
+    if (elementId) {
+      localAvailableAudioIds.delete(elementId);
+      return;
+    }
+
+    const mediaStream = new MediaStream();
+    mediaStream.addTrack(mst.mediaStreamTrack);
+
+    const audioId = availableAudioIds.pop() ?? 1;
+    localAvailableAudioIds.delete(audioId);
+
+    const el = document.getElementById(`audio-${audioId}`) as HTMLAudioElement;
+    if (el) el.srcObject = mediaStream;
+    trackIdToElementId.set(mst.mediaStreamTrack.id, audioId);
+  });
+
+  availableAudioIds = [...localAvailableAudioIds];
+}
+
+// ── Session status handler ─────────────────────────────────────────────
+
+function handleSessionChange(status: MeetSessionStatus) {
+  let statusString: string;
   switch (status.connectionState) {
     case MeetConnectionState.WAITING:
       statusString = 'WAITING';
       break;
+
     case MeetConnectionState.JOINED:
       statusString = 'JOINED';
-      // tslint:disable-next-line:no-any
-      const client = (window as any).client;
-      const mediaLayout = client.createMediaLayout({width: 500, height: 500});
-      const response = await client.applyLayout([{mediaLayout}]);
-      console.log(response);
+      console.log('[BOT] Conectado a la reunión exitosamente');
+
+      if (activeTracker) {
+        activeTracker.startTracking();
+      }
+
+      activeTranscription = new TranscriptionService(
+        () => lastSpeaker,
+        'es-ES',
+      );
+      activeTranscription.start();
       break;
+
     case MeetConnectionState.DISCONNECTED:
       statusString = 'DISCONNECTED';
+      console.log('[BOT] Reunión terminada. Generando resumen...');
+      onMeetingEnded();
       break;
+
     default:
       statusString = 'UNKNOWN';
       break;
   }
-  // Update page with session status.
-  document.getElementById('session-status')!.textContent =
-    `Session Status: ${statusString}`;
+
+  const el = document.getElementById('session-status');
+  if (el) el.textContent = `Estado: ${statusString}`;
 }
 
-const VIDEO_IDS = [1, 2, 3, 4, 5, 6];
-const AUDIO_IDS = [1, 2, 3];
+// ── Meeting lifecycle ──────────────────────────────────────────────────
 
-let availableVideoIds = [...VIDEO_IDS];
-let availableAudioIds = [...AUDIO_IDS];
-const trackIdToElementId = new Map<string, number>();
+function joinDetectedMeeting(meeting: DetectedMeeting, accessToken: string) {
+  if (activeClient) {
+    console.log(
+      `[BOT] Ya estoy en una reunión. Ignorando: ${meeting.title}`,
+    );
+    return;
+  }
 
-// Called when the Meet stream collection changes (when a Media track is added
-// to or removed from the peer connection).
-function handleStreamChange(meetStreamTracks: MeetStreamTrack[]) {
-  // We create local sets of ids so that we don't have to add back ids when
-  // tracks are removed.
-  const localAvailableVideoIds = new Set(VIDEO_IDS);
-  const localAvailableAudioIds = new Set(AUDIO_IDS);
-  meetStreamTracks.forEach((meetStreamTrack: MeetStreamTrack) => {
-    if (meetStreamTrack.mediaStreamTrack.kind === 'video') {
-      const elementId = trackIdToElementId.get(
-        meetStreamTrack.mediaStreamTrack.id,
-      );
-      if (elementId) {
-        // If a track is already in the element then we remove it from the local
-        // ids and continue.
-        localAvailableVideoIds.delete(elementId);
-        return;
+  activeMeetingCode = meeting.meetingCode;
+  activeMeetingTitle = meeting.title;
+  activeMeetingStartTime = Date.now();
+
+  console.log(
+    `[BOT] Reunión detectada: "${meeting.title}" (${meeting.meetingCode})`,
+  );
+  console.log('[BOT] Uniéndome automáticamente...');
+
+  const el = document.getElementById('bot-status');
+  if (el) el.textContent = `En reunión: ${meeting.title}`;
+
+  const client = new MeetMediaApiClientImpl({
+    meetingSpaceId: `spaces/${meeting.meetingCode}`,
+    numberOfVideoStreams: 0,
+    enableAudioStreams: true,
+    accessToken,
+  });
+
+  activeClient = client;
+  activeTracker = new MeetingTracker(client);
+
+  client.sessionStatus.subscribe(handleSessionChange);
+  client.meetStreamTracks.subscribe(handleStreamChange);
+
+  // Track last speaker for transcription attribution
+  client.mediaEntries.subscribe((entries) => {
+    for (const entry of entries) {
+      if (entry.audioMuted.get()) continue;
+      const participant = entry.participant.get();
+      if (participant) {
+        const base = participant.participant;
+        lastSpeaker =
+          base.signedInUser?.displayName ??
+          base.anonymousUser?.displayName ??
+          base.phoneUser?.displayName ??
+          'Desconocido';
       }
-      // If this is a new track, then we create a MediaStream and add it to a
-      // video element.
-      const mediaStream = new MediaStream();
-      mediaStream.addTrack(meetStreamTrack.mediaStreamTrack);
-
-      // Update id collections. We do expect to run out of available ids, but
-      // reassign to a valid id (1) in case we do.
-      const videoId = availableVideoIds.pop() ?? 1;
-      localAvailableVideoIds.delete(videoId);
-
-      // Retrieve available video element and assign media stream to it.
-      const videoIdString = `video-${videoId}`;
-      const videoElement = document.getElementById(videoIdString);
-      (videoElement! as HTMLVideoElement).srcObject = mediaStream;
-      trackIdToElementId.set(meetStreamTrack.mediaStreamTrack.id, videoId);
-    } else if (meetStreamTrack.mediaStreamTrack.kind === 'audio') {
-      const elementId = trackIdToElementId.get(
-        meetStreamTrack.mediaStreamTrack.id,
-      );
-      if (elementId) {
-        // If a track is already in the element then we remove it from the local
-        // ids and continue.
-        localAvailableAudioIds.delete(elementId);
-        return;
-      }
-
-      // If this is a new track, then we create a MediaStream and add it to a
-      // audio element.
-      const mediaStream = new MediaStream();
-      mediaStream.addTrack(meetStreamTrack.mediaStreamTrack);
-
-      // Update id collections. We do expect to run out of available ids, but
-      // reassign to a valid id (1) in case we do.
-      const audioId = availableAudioIds.pop() ?? 1;
-      localAvailableAudioIds.delete(audioId);
-
-      // Retrieve available audio element and assign media stream to it.
-      const audioIdString = `audio-${audioId}`;
-      const audioElement = document.getElementById(audioIdString);
-      (audioElement! as HTMLAudioElement).srcObject = mediaStream;
-      trackIdToElementId.set(meetStreamTrack.mediaStreamTrack.id, audioId);
     }
   });
 
-  // Set local set of tracks to top level available id collections.
-  availableVideoIds = [...localAvailableVideoIds];
-  availableAudioIds = [...localAvailableAudioIds];
-}
-
-/**
- * Create Media API client and subscribe to session status and meet stream
- * changes.
- */
-export function createClient(
-  meetingSpaceId: string,
-  numberOfVideoStreams: number,
-  enableAudioStreams: boolean,
-  accessToken: string,
-) {
-  const client = new MeetMediaApiClientImpl({
-    meetingSpaceId,
-    numberOfVideoStreams,
-    enableAudioStreams,
-    accessToken,
+  client.joinMeeting().catch((err: unknown) => {
+    console.error('[BOT] Error al unirse a la reunión:', err);
+    activeClient = null;
+    activeTracker = null;
+    const statusEl = document.getElementById('bot-status');
+    if (statusEl) statusEl.textContent = 'Error al unirse. Esperando...';
   });
-  // tslint:disable-next-line:no-any
-  (window as any).client = client;
-  client.sessionStatus.subscribe(handleSessionChange);
-  client.meetStreamTracks.subscribe(handleStreamChange);
-  console.log('Media API Client created.');
 }
 
-/**
- * Join meeting if client exists
- */
-export async function joinMeeting(): Promise<void> {
-  // tslint:disable-next-line:no-any
-  const client = (window as any).client;
-  if (!client) return;
-  console.log(await client.joinMeeting());
+function onMeetingEnded() {
+  if (activeTracker) {
+    activeTracker.stopTracking();
+  }
+  if (activeTranscription) {
+    activeTranscription.stop();
+  }
+
+  summaryEngine.generate(
+    activeTracker!,
+    activeTranscription,
+    activeMeetingCode,
+    activeMeetingTitle,
+    activeMeetingStartTime,
+  );
+
+  if (calendarService) {
+    calendarService.resetJoinedMeeting(activeMeetingCode);
+  }
+
+  activeClient = null;
+  activeTracker = null;
+  activeTranscription = null;
+  lastSpeaker = 'Desconocido';
+
+  const el = document.getElementById('bot-status');
+  if (el) el.textContent = 'Esperando siguiente reunión...';
 }
 
-/**
- * Leave meeting if client exists
- */
+// ── Public API (called from HTML) ──────────────────────────────────────
+
+export function startBot() {
+  // tslint:disable-next-line:no-any
+  const tokenResponse = (window as any).tokenResponse;
+  if (!tokenResponse) {
+    console.error('[BOT] Primero debes hacer login.');
+    return;
+  }
+  const accessToken = tokenResponse.access_token;
+
+  console.log('[BOT] Iniciando bot de reuniones...');
+  const el = document.getElementById('bot-status');
+  if (el) el.textContent = 'Bot activo - Buscando reuniones...';
+
+  calendarService = new CalendarService(accessToken);
+  calendarService.start((meeting) => {
+    joinDetectedMeeting(meeting, accessToken);
+  });
+}
+
+export function stopBot() {
+  console.log('[BOT] Deteniendo bot...');
+  if (calendarService) {
+    calendarService.stop();
+    calendarService = null;
+  }
+  if (activeClient) {
+    activeClient.leaveMeeting().catch(() => {});
+  }
+  const el = document.getElementById('bot-status');
+  if (el) el.textContent = 'Bot detenido.';
+}
+
+// ── Manual join (fallback) ─────────────────────────────────────────────
+
+export function manualJoin() {
+  // tslint:disable-next-line:no-any
+  const tokenResponse = (window as any).tokenResponse;
+  if (!tokenResponse) {
+    console.error('[BOT] Primero debes hacer login.');
+    return;
+  }
+
+  const input = document.getElementById('meeting-code') as HTMLInputElement;
+  const meetingCode = input?.value?.trim();
+  if (!meetingCode) {
+    console.error('[BOT] Ingresa un código de reunión.');
+    return;
+  }
+
+  joinDetectedMeeting(
+    {
+      meetingCode,
+      title: `Manual: ${meetingCode}`,
+      startTime: new Date(),
+    },
+    tokenResponse.access_token,
+  );
+}
+
 export function leaveMeeting() {
-  // tslint:disable-next-line:no-any
-  console.log((window as any).client.leaveMeeting());
+  if (activeClient) {
+    activeClient.leaveMeeting().catch((err: unknown) => {
+      console.error('[BOT] Error al salir:', err);
+    });
+  }
 }

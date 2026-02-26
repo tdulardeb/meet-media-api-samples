@@ -13,78 +13,143 @@ limitations under the License.
 //-->
 <!DOCTYPE html>
 <meta charset="utf-8">
-<title>Media API TS Reference Client Sample</title>
+<title>Meet Bot - Auto Join & Summarize</title>
 <head>
+<style>
+  body {
+    font-family: 'Segoe UI', system-ui, sans-serif;
+    max-width: 700px;
+    margin: 40px auto;
+    padding: 0 20px;
+    background: #f8f9fa;
+    color: #333;
+  }
+  h1 { font-size: 1.4em; color: #1a73e8; }
+  .section {
+    background: #fff;
+    border-radius: 8px;
+    padding: 16px 20px;
+    margin-bottom: 16px;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+  }
+  .section h2 {
+    margin-top: 0;
+    font-size: 1em;
+    color: #555;
+    border-bottom: 1px solid #eee;
+    padding-bottom: 8px;
+  }
+  label { display: block; margin-bottom: 4px; font-size: 0.9em; color: #666; }
+  input[type="text"] {
+    width: 100%;
+    padding: 8px;
+    border: 1px solid #ddd;
+    border-radius: 4px;
+    box-sizing: border-box;
+    margin-bottom: 10px;
+  }
+  button {
+    padding: 8px 20px;
+    border: none;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 0.9em;
+    margin-right: 8px;
+    margin-bottom: 8px;
+  }
+  .btn-primary { background: #1a73e8; color: #fff; }
+  .btn-primary:hover { background: #1557b0; }
+  .btn-success { background: #34a853; color: #fff; }
+  .btn-success:hover { background: #2d8f47; }
+  .btn-danger { background: #ea4335; color: #fff; }
+  .btn-danger:hover { background: #c5221f; }
+  .btn-secondary { background: #dadce0; color: #333; }
+  .btn-secondary:hover { background: #c0c3c7; }
+  #bot-status {
+    font-weight: bold;
+    padding: 10px;
+    border-radius: 4px;
+    background: #e8f0fe;
+    color: #1a73e8;
+    text-align: center;
+  }
+  #session-status {
+    font-size: 0.85em;
+    color: #888;
+    text-align: center;
+    margin-top: 8px;
+  }
+  .hint { font-size: 0.8em; color: #999; margin-top: 4px; }
+</style>
 </head>
 <body>
-  <script src="https://accounts.google.com/gsi/client" async>
-    </script>
+  <script src="https://accounts.google.com/gsi/client" async></script>
   <script src="bundle.js"></script>
+
+  <h1>Meet Bot - Auto Join & Summarize</h1>
+
+  <!-- Login Section -->
+  <div class="section">
+    <h2>1. Autenticación</h2>
+    <label for="client-id">Client ID de Google Cloud</label>
+    <input id="client-id" type="text" placeholder="xxxx.apps.googleusercontent.com">
+    <button id="login" class="btn-primary">Login con Google</button>
+    <p class="hint">Se pedirán permisos de Meet + Calendar.</p>
+  </div>
+
+  <!-- Bot Controls -->
+  <div class="section">
+    <h2>2. Control del Bot</h2>
+    <button id="start-bot" class="btn-success" onclick="startBot()">Iniciar Bot</button>
+    <button id="stop-bot" class="btn-danger" onclick="stopBot()">Detener Bot</button>
+    <div id="bot-status">Bot detenido</div>
+    <p id="session-status"></p>
+  </div>
+
+  <!-- Manual Join Fallback -->
+  <div class="section">
+    <h2>3. Unirse manualmente (opcional)</h2>
+    <label for="meeting-code">Código de reunión</label>
+    <input id="meeting-code" type="text" placeholder="abc-defg-hij">
+    <button class="btn-secondary" onclick="manualJoin()">Unirse</button>
+    <button class="btn-danger" onclick="leaveMeeting()">Salir</button>
+  </div>
+
+  <!-- Hidden audio elements for WebRTC streams -->
+  <audio id="audio-1" autoplay></audio>
+  <audio id="audio-2" autoplay></audio>
+  <audio id="audio-3" autoplay></audio>
+
   <script>
     document.addEventListener('DOMContentLoaded', () => {
-      const rangeInput = document.getElementById('video-stream');
-      rangeInput.addEventListener('input', (event) => {
-        const newValue = event.target.value;
-        document.getElementById('video-stream-label').textContent = `Number of video streams: ${newValue}`;
-      });
-
-      const createClientButton = document.getElementById('create-client');
-      createClientButton.addEventListener('click', (event) => {
-        if (!window.tokenResponse) {
-          throw new Error('You must login before creating the client');
-        }
-        const authToken = window.tokenResponse.access_token;
-        const meetingCode = document.getElementById('meeting-code').value;
-        const videoStreamCount = document.getElementById('video-stream').value;
-        const enableAudio = document.getElementById('audio-stream').checked;
-        createClient('spaces/' + meetingCode, videoStreamCount, enableAudio, authToken);
-      });
-
       const loginButton = document.getElementById('login');
-      loginButton.addEventListener('click', (event) => {
+      loginButton.addEventListener('click', () => {
         const clientId = document.getElementById('client-id').value;
         if (!clientId) {
-            throw new Error("Please input a google cloud client id before logging in");
+          alert('Ingresa tu Client ID de Google Cloud');
+          return;
         }
         const client = google.accounts.oauth2.initTokenClient({
-              client_id: clientId,
-              scope: 'https://www.googleapis.com/auth/meetings.space.created https://www.googleapis.com/auth/meetings.conference.media.readonly https://www.googleapis.com/auth/meetings.space.readonly',
-              callback: (tokenResponse) => {
-                  console.log('response');
-                  console.log(tokenResponse);
-                  window.tokenResponse = tokenResponse;
-              },
-              error_callback: (errorResponse) => {
-                  console.log('error');
-                  console.log(errorResponse);
-              },
-          });
-          window.client = client;
-          client.requestAccessToken();
+          client_id: clientId,
+          scope: [
+            'https://www.googleapis.com/auth/meetings.space.created',
+            'https://www.googleapis.com/auth/meetings.conference.media.readonly',
+            'https://www.googleapis.com/auth/meetings.space.readonly',
+            'https://www.googleapis.com/auth/calendar.readonly',
+          ].join(' '),
+          callback: (tokenResponse) => {
+            console.log('[BOT] Login exitoso.');
+            window.tokenResponse = tokenResponse;
+            loginButton.textContent = 'Logueado ✓';
+            loginButton.disabled = true;
+          },
+          error_callback: (errorResponse) => {
+            console.error('[BOT] Error de login:', errorResponse);
+          },
+        });
+        client.requestAccessToken();
       });
     });
   </script>
-  <label for="client-id">Client ID</label>
-  <input id="client-id">
-  <button id="login">Login</button>
-  <label for="meeting-code">Meeting Code</label>
-  <input id="meeting-code">
-  <label id="video-stream-label" for="video-stream">Number of video streams: 0</label>
-  <input id="video-stream" type="range" min="0" max="3" value="0">
-  <label for="audio-stream">Enable Audio?</label>
-  <input id="audio-stream" type="checkbox">
-  <button id="create-client">Create Client</button>
-  <p id="session-status">Session Status: New</p>
-  <button id="join-meeting" onclick="joinMeeting()">Join Meeting</button>
-  <button id="leave-meeting" onclick="leaveMeeting()">Leave Meeting</button>
-  <video id="video-1" autoplay ></video>
-  <video id="video-2" autoplay ></video>
-  <video id="video-3" autoplay ></video>
-  <video id="video-4" autoplay ></video>
-  <video id="video-5" autoplay ></video>
-  <video id="video-6" autoplay ></video>
-  <audio id="audio-1" autoplay ></audio>
-  <audio id="audio-2" autoplay ></audio>
-  <audio id="audio-3" autoplay ></audio>
 </body>
 </html>
