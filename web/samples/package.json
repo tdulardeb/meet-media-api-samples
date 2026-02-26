@@ -14,5 +14,8 @@
     "ts-loader": "^9.5.1",
     "typescript": "^5.5.4",
     "webpack": "^5.93.0"
+  },
+  "devDependencies": {
+    "webpack-cli": "^6.0.1"
   }
 }
